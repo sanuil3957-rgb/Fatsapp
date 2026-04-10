@@ -2,466 +2,533 @@
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-    <title>WhatsApp Clone - Звонки, голосовые сообщения</title>
-    <!-- Firebase SDK -->
-    <script type="module">
-        import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js';
-        import { getAuth, signInWithPhoneNumber, RecaptchaVerifier, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
-        import { getFirestore, collection, addDoc, query, where, getDocs, updateDoc, doc, onSnapshot, orderBy, serverTimestamp, getDoc, setDoc, arrayUnion, arrayRemove } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js';
-        import { getStorage, ref, uploadBytes, getDownloadURL } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js';
-        
-        // Конфигурация Firebase (СОЗДАЙТЕ СВОЙ ПРОЕКТ В FIREBASE)
-        const firebaseConfig = {
-            apiKey: "ВАШ_API_KEY",
-            authDomain: "ВАШ_AUTH_DOMAIN",
-            projectId: "ВАШ_PROJECT_ID",
-            storageBucket: "ВАШ_STORAGE_BUCKET",
-            messagingSenderId: "ВАШ_SENDER_ID",
-            appId: "ВАШ_APP_ID"
-        };
-        
-        const app = initializeApp(firebaseConfig);
-        const auth = getAuth(app);
-        const db = getFirestore(app);
-        const storage = getStorage(app);
-        
-        // Глобальные переменные
-        let currentUser = null;
-        let currentChatId = null;
-        let mediaRecorder = null;
-        let audioChunks = [];
-        let peerConnection = null;
-        let localStream = null;
-        let remoteStream = null;
-        let callStatus = null;
-        
-        // DOM элементы
-        const authScreen = document.getElementById('authScreen');
-        const appScreen = document.getElementById('appScreen');
-        const phoneInput = document.getElementById('phoneInput');
-        const codeInput = document.getElementById('codeInput');
-        const sendCodeBtn = document.getElementById('sendCodeBtn');
-        const verifyCodeBtn = document.getElementById('verifyCodeBtn');
-        const logoutBtn = document.getElementById('logoutBtn');
-        const profileBtn = document.getElementById('profileBtn');
-        const profileModal = document.getElementById('profileModal');
-        const callModal = document.getElementById('callModal');
-        const voiceMsgBtn = document.getElementById('voiceMsgBtn');
-        const addContactBtn = document.getElementById('addContactBtn');
-        const searchPhone = document.getElementById('searchPhone');
-        const searchResult = document.getElementById('searchResult');
-        const callsList = document.getElementById('callsList');
-        const messagesArea = document.getElementById('messagesArea');
-        const messageInput = document.getElementById('messageInput');
-        const sendBtn = document.getElementById('sendBtn');
-        const recordStatus = document.getElementById('recordStatus');
-        
-        let confirmationResult = null;
-        
-        // Инициализация reCAPTCHA
-        window.recaptchaVerifier = new RecaptchaVerifier(auth, 'sendCodeBtn', {
-            'size': 'invisible',
-            'callback': () => {}
-        });
-        
-        // Отправка кода
-        sendCodeBtn.onclick = async () => {
-            const phone = phoneInput.value;
-            if (!phone) return alert('Введите номер телефона');
-            try {
-                confirmationResult = await signInWithPhoneNumber(auth, phone, window.recaptchaVerifier);
-                alert('Код отправлен!');
-                document.getElementById('codeSection').style.display = 'block';
-                sendCodeBtn.style.display = 'none';
-            } catch (error) {
-                alert('Ошибка: ' + error.message);
-            }
-        };
-        
-        // Подтверждение кода
-        verifyCodeBtn.onclick = async () => {
-            const code = codeInput.value;
-            if (!code) return;
-            try {
-                const result = await confirmationResult.confirm(code);
-                currentUser = result.user;
-                await registerUser(currentUser.phoneNumber);
-                checkAuthState();
-            } catch (error) {
-                alert('Неверный код');
-            }
-        };
-        
-        // Регистрация пользователя в Firestore
-        async function registerUser(phone) {
-            const userRef = doc(db, 'users', phone);
-            const userSnap = await getDoc(userRef);
-            if (!userSnap.exists()) {
-                await setDoc(userRef, {
-                    phone: phone,
-                    name: phone,
-                    avatar: phone.slice(-2),
-                    status: 'online',
-                    createdAt: serverTimestamp()
-                });
-            }
-            await updateDoc(userRef, { status: 'online', lastSeen: serverTimestamp() });
-        }
-        
-        // Проверка состояния авторизации
-        onAuthStateChanged(auth, async (user) => {
-            if (user) {
-                currentUser = user;
-                await registerUser(user.phoneNumber);
-                authScreen.style.display = 'none';
-                appScreen.style.display = 'flex';
-                loadContacts();
-                loadCalls();
-                setupRealtimeUpdates();
-            } else {
-                authScreen.style.display = 'flex';
-                appScreen.style.display = 'none';
-            }
-        });
-        
-        // Загрузка контактов (пользователей)
-        async function loadContacts() {
-            const usersRef = collection(db, 'users');
-            const q = query(usersRef);
-            const snapshot = await getDocs(q);
-            const contactsList = document.getElementById('contactsList');
-            contactsList.innerHTML = '';
-            snapshot.forEach(doc => {
-                const user = doc.data();
-                if (user.phone !== currentUser.phoneNumber) {
-                    contactsList.innerHTML += `
-                        <div class="chat-item" onclick="startChat('${user.phone}')">
-                            <div class="chat-avatar">${user.avatar}</div>
-                            <div class="chat-info">
-                                <div class="chat-name">${user.name}</div>
-                                <div class="chat-last-msg">${user.status || 'online'}</div>
-                            </div>
-                            <button class="call-btn-small" onclick="event.stopPropagation(); makeCall('${user.phone}')">📞</button>
-                        </div>
-                    `;
-                }
-            });
-        }
-        
-        // Поиск по номеру
-        searchPhone.oninput = async () => {
-            const phone = searchPhone.value;
-            if (phone.length < 5) return;
-            const usersRef = collection(db, 'users');
-            const q = query(usersRef, where('phone', '==', phone));
-            const snapshot = await getDocs(q);
-            if (!snapshot.empty) {
-                const user = snapshot.docs[0].data();
-                searchResult.innerHTML = `
-                    <div class="search-result-item">
-                        <div>${user.name}</div>
-                        <button onclick="startChat('${phone}')">Написать</button>
-                        <button onclick="makeCall('${phone}')">Позвонить</button>
-                    </div>
-                `;
-            } else {
-                searchResult.innerHTML = '<div>Пользователь не найден</div>';
-            }
-        };
-        
-        // Начать чат
-        window.startChat = async (otherPhone) => {
-            currentChatId = [currentUser.phoneNumber, otherPhone].sort().join('_');
-            const chatRef = doc(db, 'chats', currentChatId);
-            const chatSnap = await getDoc(chatRef);
-            if (!chatSnap.exists()) {
-                await setDoc(chatRef, {
-                    participants: [currentUser.phoneNumber, otherPhone],
-                    createdAt: serverTimestamp()
-                });
-            }
-            loadMessages();
-            document.getElementById('currentChatName').innerText = otherPhone;
-            document.getElementById('chatWindow').style.display = 'flex';
-            if (window.innerWidth <= 700) {
-                document.getElementById('chatsPanel').classList.add('hide-on-mobile');
-            }
-        };
-        
-        // Загрузка сообщений
-        async function loadMessages() {
-            if (!currentChatId) return;
-            const messagesRef = collection(db, 'chats', currentChatId, 'messages');
-            const q = query(messagesRef, orderBy('timestamp', 'asc'));
-            onSnapshot(q, (snapshot) => {
-                messagesArea.innerHTML = '';
-                snapshot.forEach(doc => {
-                    const msg = doc.data();
-                    const isOutgoing = msg.sender === currentUser.phoneNumber;
-                    messagesArea.innerHTML += `
-                        <div class="message ${isOutgoing ? 'outgoing' : 'incoming'}">
-                            <div class="message-text">${msg.type === 'voice' ? '🎤 Голосовое сообщение' : msg.text}</div>
-                            ${msg.audioURL ? `<audio controls src="${msg.audioURL}" style="max-width: 200px;"></audio>` : ''}
-                            <div class="message-time">${new Date(msg.timestamp?.toDate()).toLocaleTimeString()}</div>
-                        </div>
-                    `;
-                });
-                messagesArea.scrollTop = messagesArea.scrollHeight;
-            });
-        }
-        
-        // Отправка текстового сообщения
-        sendBtn.onclick = async () => {
-            const text = messageInput.value;
-            if (!text || !currentChatId) return;
-            const messagesRef = collection(db, 'chats', currentChatId, 'messages');
-            await addDoc(messagesRef, {
-                text: text,
-                sender: currentUser.phoneNumber,
-                type: 'text',
-                timestamp: serverTimestamp()
-            });
-            messageInput.value = '';
-        };
-        
-        // Голосовые сообщения
-        let isRecording = false;
-        voiceMsgBtn.onmousedown = async () => {
-            if (!currentChatId) return;
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            mediaRecorder = new MediaRecorder(stream);
-            audioChunks = [];
-            mediaRecorder.ondataavailable = event => audioChunks.push(event.data);
-            mediaRecorder.onstop = async () => {
-                const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
-                const audioRef = ref(storage, `voice/${currentChatId}_${Date.now()}.wav`);
-                await uploadBytes(audioRef, audioBlob);
-                const audioURL = await getDownloadURL(audioRef);
-                const messagesRef = collection(db, 'chats', currentChatId, 'messages');
-                await addDoc(messagesRef, {
-                    type: 'voice',
-                    sender: currentUser.phoneNumber,
-                    audioURL: audioURL,
-                    timestamp: serverTimestamp()
-                });
-                recordStatus.style.display = 'none';
-                stream.getTracks().forEach(track => track.stop());
-            };
-            mediaRecorder.start();
-            isRecording = true;
-            recordStatus.style.display = 'block';
-        };
-        
-        voiceMsgBtn.onmouseup = () => {
-            if (mediaRecorder && isRecording) {
-                mediaRecorder.stop();
-                isRecording = false;
-            }
-        };
-        
-        // Звонки WebRTC
-        window.makeCall = async (otherPhone) => {
-            callModal.style.display = 'flex';
-            const callId = `${currentUser.phoneNumber}_${otherPhone}_${Date.now()}`;
-            const callRef = doc(db, 'calls', callId);
-            
-            localStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
-            remoteStream = new MediaStream();
-            
-            const configuration = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
-            peerConnection = new RTCPeerConnection(configuration);
-            
-            localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
-            peerConnection.ontrack = event => {
-                remoteStream.addTrack(event.track);
-                const remoteAudio = new Audio();
-                remoteAudio.srcObject = remoteStream;
-                remoteAudio.play();
-            };
-            
-            peerConnection.onicecandidate = async (event) => {
-                if (event.candidate) {
-                    await updateDoc(callRef, {
-                        candidate: event.candidate,
-                        status: 'calling'
-                    });
-                }
-            };
-            
-            const offer = await peerConnection.createOffer();
-            await peerConnection.setLocalDescription(offer);
-            
-            await setDoc(callRef, {
-                from: currentUser.phoneNumber,
-                to: otherPhone,
-                offer: offer,
-                status: 'calling',
-                timestamp: serverTimestamp()
-            });
-            
-            // Слушаем ответ
-            onSnapshot(doc(db, 'calls', callId), async (snap) => {
-                const data = snap.data();
-                if (data.answer && peerConnection.signalingState !== 'stable') {
-                    await peerConnection.setRemoteDescription(new RTCSessionDescription(data.answer));
-                }
-                if (data.candidate) {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
-                }
-                if (data.status === 'rejected') {
-                    callModal.style.display = 'none';
-                    alert('Звонок отклонен');
-                }
-                if (data.status === 'ended') {
-                    callModal.style.display = 'none';
-                }
-            });
-        };
-        
-        window.answerCall = async (callId, offer) => {
-            callModal.style.display = 'flex';
-            localStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
-            remoteStream = new MediaStream();
-            
-            peerConnection = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-            localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
-            peerConnection.ontrack = event => {
-                remoteStream.addTrack(event.track);
-                const remoteAudio = new Audio();
-                remoteAudio.srcObject = remoteStream;
-                remoteAudio.play();
-            };
-            
-            await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
-            const answer = await peerConnection.createAnswer();
-            await peerConnection.setLocalDescription(answer);
-            
-            await updateDoc(doc(db, 'calls', callId), { answer: answer, status: 'connected' });
-        };
-        
-        window.endCall = () => {
-            if (peerConnection) peerConnection.close();
-            if (localStream) localStream.getTracks().forEach(track => track.stop());
-            callModal.style.display = 'none';
-        };
-        
-        // Профиль
-        profileBtn.onclick = () => profileModal.style.display = 'flex';
-        window.closeProfile = () => profileModal.style.display = 'none';
-        
-        window.updateProfile = async () => {
-            const newName = document.getElementById('profileName').value;
-            if (newName) {
-                const userRef = doc(db, 'users', currentUser.phoneNumber);
-                await updateDoc(userRef, { name: newName });
-                alert('Профиль обновлен');
-                loadContacts();
-            }
-        };
-        
-        // Выход
-        logoutBtn.onclick = async () => {
-            await signOut(auth);
-            location.reload();
-        };
-        
-        function checkAuthState() {
-            if (currentUser) {
-                authScreen.style.display = 'none';
-                appScreen.style.display = 'flex';
-            }
-        }
-        
-        // Загрузка истории звонков
-        async function loadCalls() {
-            const callsRef = collection(db, 'calls');
-            const q = query(callsRef, where('from', '==', currentUser.phoneNumber));
-            onSnapshot(q, (snapshot) => {
-                callsList.innerHTML = '<h3>История звонков</h3>';
-                snapshot.forEach(doc => {
-                    const call = doc.data();
-                    callsList.innerHTML += `<div>📞 Звонок для ${call.to} - ${call.status}</div>`;
-                });
-            });
-        }
-        
-        function setupRealtimeUpdates() {
-            // Слушаем входящие звонки
-            const callsRef = collection(db, 'calls');
-            const q = query(callsRef, where('to', '==', currentUser?.phoneNumber), where('status', '==', 'calling'));
-            onSnapshot(q, (snapshot) => {
-                snapshot.forEach(doc => {
-                    const call = doc.data();
-                    if (confirm(`Входящий звонок от ${call.from}`)) {
-                        answerCall(doc.id, call.offer);
-                    } else {
-                        updateDoc(doc.ref, { status: 'rejected' });
-                    }
-                });
-            });
-        }
-    </script>
-    
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>WhatsApp Clone — Звонки, голосовые, регистрация</title>
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
-        body { background: #121b22; height: 100vh; display: flex; justify-content: center; align-items: center; }
-        .app-container { width: 100%; height: 100%; max-width: 1400px; background: #f0f2f5; display: flex; position: relative; }
-        .auth-container { display: flex; justify-content: center; align-items: center; width: 100%; height: 100%; background: #075e54; }
-        .auth-card { background: white; padding: 40px; border-radius: 12px; width: 90%; max-width: 400px; text-align: center; }
-        .auth-card input { width: 100%; padding: 12px; margin: 10px 0; border: 1px solid #ddd; border-radius: 24px; font-size: 16px; }
-        .auth-card button { background: #25D366; color: white; border: none; padding: 12px 24px; border-radius: 24px; cursor: pointer; font-size: 16px; }
-        .chats-panel { width: 30%; background: white; border-right: 1px solid #e9ecef; display: flex; flex-direction: column; }
-        .chats-header { padding: 16px; background: #f0f2f5; display: flex; justify-content: space-between; align-items: center; }
-        .avatar { width: 40px; height: 40px; border-radius: 50%; background: #25D366; display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; }
-        .search-bar { padding: 8px 16px; background: white; }
-        .search-box { background: #f0f2f5; border-radius: 20px; padding: 8px 12px; display: flex; gap: 10px; }
-        .search-box input { background: none; border: none; outline: none; width: 100%; }
-        .chats-list, .contacts-list { flex: 1; overflow-y: auto; }
-        .chat-item { display: flex; align-items: center; padding: 12px 16px; gap: 12px; cursor: pointer; border-bottom: 1px solid #f0f2f5; position: relative; }
-        .chat-item:hover { background: #f5f6f6; }
-        .chat-avatar { width: 49px; height: 49px; border-radius: 50%; background: #25D366; display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 20px; }
-        .chat-info { flex: 1; }
-        .chat-name { font-weight: 500; font-size: 16px; }
-        .call-btn-small { background: #25D366; border: none; border-radius: 20px; padding: 6px 12px; cursor: pointer; }
-        .chat-window { flex: 1; display: none; flex-direction: column; background: #efeae2; }
-        .chat-header { background: #f0f2f5; padding: 10px 16px; display: flex; align-items: center; gap: 15px; cursor: pointer; }
-        .messages-area { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 8px; }
-        .message { max-width: 65%; padding: 8px 12px; border-radius: 12px; font-size: 14px; }
-        .message.incoming { background: white; align-self: flex-start; border-top-left-radius: 4px; }
-        .message.outgoing { background: #d9fdd3; align-self: flex-end; border-top-right-radius: 4px; }
-        .message-input-area { background: #f0f2f5; padding: 12px 16px; display: flex; gap: 12px; align-items: center; }
-        .message-input { flex: 1; background: white; border: none; border-radius: 20px; padding: 10px 16px; outline: none; }
-        .emoji-btn, .attach-btn, .voice-btn { font-size: 24px; cursor: pointer; background: none; border: none; }
-        .send-btn { background: #25D366; border: none; color: white; width: 36px; height: 36px; border-radius: 50%; cursor: pointer; }
-        .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); justify-content: center; align-items: center; z-index: 1000; }
-        .modal-content { background: white; padding: 24px; border-radius: 12px; width: 90%; max-width: 400px; }
-        .record-status { position: fixed; bottom: 100px; left: 50%; transform: translateX(-50%); background: red; color: white; padding: 8px 16px; border-radius: 20px; display: none; z-index: 100; }
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background: #121b22;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            overflow: hidden;
+        }
+
+        /* Основной контейнер */
+        .app-container {
+            width: 100%;
+            height: 100%;
+            max-width: 1400px;
+            background: #f0f2f5;
+            display: flex;
+            position: relative;
+            box-shadow: 0 0 20px rgba(0,0,0,0.2);
+        }
+
+        /* ========== ЭКРАН РЕГИСТРАЦИИ ========== */
+        .auth-screen {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(135deg, #075e54 0%, #128c7e 100%);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 1000;
+            transition: all 0.3s;
+        }
+
+        .auth-card {
+            background: white;
+            border-radius: 24px;
+            padding: 32px 24px;
+            width: 90%;
+            max-width: 400px;
+            text-align: center;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.2);
+        }
+
+        .auth-card h2 {
+            color: #075e54;
+            margin-bottom: 8px;
+        }
+
+        .auth-card p {
+            color: #667781;
+            font-size: 14px;
+            margin-bottom: 24px;
+        }
+
+        .auth-card input {
+            width: 100%;
+            padding: 14px 16px;
+            margin: 8px 0;
+            border: 1px solid #e0e0e0;
+            border-radius: 28px;
+            font-size: 16px;
+            outline: none;
+            transition: border 0.2s;
+        }
+
+        .auth-card input:focus {
+            border-color: #25D366;
+        }
+
+        .auth-card button {
+            background: #25D366;
+            color: white;
+            border: none;
+            padding: 12px 28px;
+            border-radius: 28px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-top: 12px;
+            width: 100%;
+            transition: transform 0.1s;
+        }
+
+        .auth-card button:active {
+            transform: scale(0.98);
+        }
+
+        .code-section {
+            display: none;
+            margin-top: 16px;
+        }
+
+        /* ========== ОСНОВНОЕ ПРИЛОЖЕНИЕ ========== */
+        .main-app {
+            display: none;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* Панель чатов */
+        .chats-panel {
+            width: 30%;
+            background: white;
+            border-right: 1px solid #e9ecef;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .chats-header {
+            padding: 16px;
+            background: #f0f2f5;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid #e9ecef;
+        }
+
+        .avatar {
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            background: #25D366;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-weight: bold;
+            font-size: 18px;
+            cursor: pointer;
+        }
+
+        .header-icons {
+            display: flex;
+            gap: 20px;
+            font-size: 22px;
+            cursor: pointer;
+            color: #54656f;
+        }
+
+        .header-icons span:hover {
+            color: #25D366;
+        }
+
+        .search-bar {
+            padding: 8px 16px;
+            background: white;
+        }
+
+        .search-box {
+            background: #f0f2f5;
+            border-radius: 20px;
+            padding: 8px 12px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #7a7f85;
+        }
+
+        .search-box input {
+            background: none;
+            border: none;
+            outline: none;
+            width: 100%;
+            font-size: 14px;
+        }
+
+        .chats-list {
+            flex: 1;
+            overflow-y: auto;
+        }
+
+        .chat-item {
+            display: flex;
+            align-items: center;
+            padding: 12px 16px;
+            gap: 12px;
+            cursor: pointer;
+            transition: background 0.2s;
+            border-bottom: 1px solid #f0f2f5;
+        }
+
+        .chat-item:hover {
+            background: #f5f6f6;
+        }
+
+        .chat-item.active {
+            background: #e9ecef;
+        }
+
+        .chat-avatar {
+            width: 49px;
+            height: 49px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #25D366, #128C7E);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-weight: bold;
+            font-size: 20px;
+        }
+
+        .chat-info {
+            flex: 1;
+        }
+
+        .chat-name {
+            font-weight: 500;
+            font-size: 16px;
+            color: #111b21;
+        }
+
+        .chat-last-msg {
+            font-size: 13px;
+            color: #667781;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 180px;
+        }
+
+        .chat-time {
+            font-size: 11px;
+            color: #8696a0;
+        }
+
+        .call-btn-small {
+            background: none;
+            border: none;
+            font-size: 20px;
+            cursor: pointer;
+            padding: 8px;
+            border-radius: 50%;
+        }
+
+        /* Окно чата */
+        .chat-window {
+            flex: 1;
+            display: none;
+            flex-direction: column;
+            background: #efeae2;
+            background-image: radial-gradient(circle at 10% 20%, rgba(220, 220, 220, 0.1) 2%, transparent 2%);
+            background-size: 30px 30px;
+        }
+
+        .chat-header {
+            background: #f0f2f5;
+            padding: 10px 16px;
+            display: flex;
+            align-items: center;
+            gap: 15px;
+            border-bottom: 1px solid #e9ecef;
+        }
+
+        .chat-header .chat-name {
+            font-size: 16px;
+            font-weight: 500;
+            flex: 1;
+        }
+
+        .call-header-btn {
+            font-size: 22px;
+            background: none;
+            border: none;
+            cursor: pointer;
+            padding: 8px;
+        }
+
+        /* Сообщения */
+        .messages-area {
+            flex: 1;
+            overflow-y: auto;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .message {
+            max-width: 70%;
+            padding: 8px 12px;
+            border-radius: 12px;
+            font-size: 14px;
+            position: relative;
+            word-wrap: break-word;
+            animation: fadeIn 0.2s ease;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .message.incoming {
+            background: white;
+            align-self: flex-start;
+            border-top-left-radius: 4px;
+        }
+
+        .message.outgoing {
+            background: #d9fdd3;
+            align-self: flex-end;
+            border-top-right-radius: 4px;
+        }
+
+        .message-text {
+            margin-bottom: 4px;
+        }
+
+        .message-time {
+            font-size: 10px;
+            color: #667781;
+            text-align: right;
+        }
+
+        audio {
+            max-width: 200px;
+            height: 36px;
+            border-radius: 20px;
+        }
+
+        /* Ввод сообщения */
+        .message-input-area {
+            background: #f0f2f5;
+            padding: 12px 16px;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            border-top: 1px solid #e9ecef;
+        }
+
+        .voice-btn, .attach-btn {
+            font-size: 24px;
+            cursor: pointer;
+            background: none;
+            border: none;
+            color: #54656f;
+            transition: transform 0.1s;
+        }
+
+        .voice-btn:active {
+            transform: scale(0.9);
+        }
+
+        .message-input {
+            flex: 1;
+            background: white;
+            border: none;
+            border-radius: 20px;
+            padding: 10px 16px;
+            outline: none;
+            font-size: 15px;
+        }
+
+        .send-btn {
+            background: #25D366;
+            border: none;
+            color: white;
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 18px;
+        }
+
+        /* Модальные окна */
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.6);
+            justify-content: center;
+            align-items: center;
+            z-index: 2000;
+            backdrop-filter: blur(4px);
+        }
+
+        .modal-content {
+            background: white;
+            padding: 24px;
+            border-radius: 24px;
+            width: 90%;
+            max-width: 350px;
+        }
+
+        .modal-content h3 {
+            margin-bottom: 16px;
+            color: #075e54;
+        }
+
+        .modal-content input {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #ddd;
+            border-radius: 24px;
+            margin: 8px 0;
+        }
+
+        .modal-content button {
+            background: #25D366;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 24px;
+            margin: 8px 4px;
+            cursor: pointer;
+        }
+
+        .record-status {
+            position: fixed;
+            bottom: 100px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: #ff4444;
+            color: white;
+            padding: 10px 20px;
+            border-radius: 40px;
+            display: none;
+            z-index: 1500;
+            font-weight: bold;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+            animation: pulse 1s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.7; }
+        }
+
+        /* Адаптив */
         @media (max-width: 700px) {
-            .chats-panel { width: 100%; position: absolute; height: 100%; z-index: 2; transition: transform 0.3s; }
-            .chats-panel.hide-on-mobile { transform: translateX(-100%); }
-            .chat-window { width: 100%; position: absolute; z-index: 1; }
+            .chats-panel {
+                width: 100%;
+                position: absolute;
+                height: 100%;
+                z-index: 2;
+                transition: transform 0.3s;
+            }
+            .chats-panel.hide-on-mobile {
+                transform: translateX(-100%);
+            }
+            .chat-window {
+                width: 100%;
+                position: absolute;
+                z-index: 1;
+            }
+        }
+
+        .search-result-item {
+            background: white;
+            padding: 12px;
+            border-radius: 12px;
+            margin-top: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+
+        .search-result-item button {
+            background: #25D366;
+            border: none;
+            padding: 6px 12px;
+            border-radius: 20px;
+            margin-left: 8px;
+            cursor: pointer;
+        }
+
+        .calls-list {
+            padding: 12px;
+            border-top: 1px solid #e9ecef;
+            max-height: 200px;
+            overflow-y: auto;
+        }
+
+        .calls-list h4 {
+            font-size: 12px;
+            color: #667781;
+            margin-bottom: 8px;
+        }
+
+        .call-item {
+            font-size: 13px;
+            padding: 6px 0;
+            border-bottom: 1px solid #f0f2f5;
         }
     </style>
 </head>
 <body>
-    <div id="authScreen" class="auth-container">
-        <div class="auth-card">
-            <h2>WhatsApp Clone</h2>
-            <input type="tel" id="phoneInput" placeholder="+7XXXXXXXXXX" value="+79161234567">
-            <button id="sendCodeBtn">Отправить код</button>
-            <div id="codeSection" style="display:none;">
-                <input type="text" id="codeInput" placeholder="Введите код из SMS">
-                <button id="verifyCodeBtn">Подтвердить</button>
-            </div>
-            <div id="recaptcha-container"></div>
+
+<!-- ЭКРАН РЕГИСТРАЦИИ -->
+<div class="auth-screen" id="authScreen">
+    <div class="auth-card">
+        <h2>📱 WhatsApp Clone</h2>
+        <p>Войдите по номеру телефона</p>
+        <input type="tel" id="phoneInput" placeholder="+7 999 123-45-67" value="+79161234567">
+        <button id="sendCodeBtn">📲 Отправить код</button>
+        <div class="code-section" id="codeSection">
+            <input type="text" id="codeInput" placeholder="Введите код 123456">
+            <button id="verifyCodeBtn">✅ Подтвердить</button>
         </div>
+        <p style="font-size: 12px; margin-top: 16px; color: #888;">Демо-код: 123456</p>
     </div>
-    
-    <div id="appScreen" class="app-container" style="display:none;">
+</div>
+
+<!-- ОСНОВНОЕ ПРИЛОЖЕНИЕ -->
+<div class="main-app" id="mainApp">
+    <div class="app-container">
+        <!-- Панель чатов -->
         <div class="chats-panel" id="chatsPanel">
             <div class="chats-header">
-                <div class="avatar" id="userAvatar">Я</div>
+                <div class="avatar" id="userAvatar">👤</div>
                 <div class="header-icons">
                     <span id="profileBtn">👤</span>
                     <span id="logoutBtn">🚪</span>
@@ -469,45 +536,514 @@
             </div>
             <div class="search-bar">
                 <div class="search-box">
-                    🔍 <input type="text" id="searchPhone" placeholder="Поиск по номеру">
+                    🔍 <input type="text" id="searchPhone" placeholder="Поиск по номеру телефона">
                 </div>
-                <div id="searchResult" style="margin-top: 8px;"></div>
+                <div id="searchResult"></div>
             </div>
             <div class="chats-list" id="contactsList"></div>
-            <div id="callsList" style="padding: 12px; border-top: 1px solid #ddd;"></div>
+            <div class="calls-list" id="callsList">
+                <h4>📞 История звонков</h4>
+            </div>
         </div>
-        
+
+        <!-- Окно чата -->
         <div class="chat-window" id="chatWindow">
             <div class="chat-header" id="chatHeader">
                 <div class="chat-avatar" id="currentChatAvatar">👤</div>
                 <div class="chat-name" id="currentChatName">Выберите чат</div>
+                <button class="call-header-btn" id="callHeaderBtn">📞</button>
             </div>
-            <div class="messages-area" id="messagesArea"></div>
+            <div class="messages-area" id="messagesArea">
+                <div style="text-align: center; color: #667781; margin-top: 50px;">💬 Выберите чат или найдите пользователя по номеру</div>
+            </div>
             <div class="message-input-area">
-                <button class="emoji-btn">😊</button>
                 <button class="voice-btn" id="voiceMsgBtn">🎤</button>
                 <input type="text" class="message-input" id="messageInput" placeholder="Введите сообщение">
                 <button class="send-btn" id="sendBtn">➤</button>
             </div>
         </div>
     </div>
-    
-    <div id="recordStatus" class="record-status">🎙️ Запись...</div>
-    
-    <div id="profileModal" class="modal">
-        <div class="modal-content">
-            <h3>Профиль</h3>
-            <input type="text" id="profileName" placeholder="Ваше имя">
-            <button onclick="updateProfile()">Сохранить</button>
-            <button onclick="closeProfile()">Закрыть</button>
-        </div>
+</div>
+
+<!-- Модальное окно профиля -->
+<div class="modal" id="profileModal">
+    <div class="modal-content">
+        <h3>👤 Мой профиль</h3>
+        <input type="text" id="profileName" placeholder="Ваше имя">
+        <p style="font-size: 12px; color: #888;" id="profilePhone"></p>
+        <button onclick="updateProfile()">💾 Сохранить</button>
+        <button onclick="closeProfileModal()">Закрыть</button>
     </div>
-    
-    <div id="callModal" class="modal">
-        <div class="modal-content" style="text-align:center;">
-            <h3>Звонок...</h3>
-            <button onclick="endCall()" style="background:red; color:white; padding:12px 24px;">Завершить</button>
-        </div>
+</div>
+
+<!-- Модальное окно звонка -->
+<div class="modal" id="callModal">
+    <div class="modal-content" style="text-align: center;">
+        <h3 id="callStatus">📞 Звонок...</h3>
+        <div style="font-size: 48px; margin: 20px;">🎧</div>
+        <button onclick="endCall()" style="background: #ff4444; color: white; padding: 12px 24px;">❌ Завершить</button>
     </div>
+</div>
+
+<div class="record-status" id="recordStatus">🎙️ Запись голосового сообщения...</div>
+
+<script>
+    // ========== ДАННЫЕ (локальное хранилище) ==========
+    let currentUser = null;
+    let currentChatId = null;
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let isRecording = false;
+    let activeCall = null;
+
+    // Хранилище пользователей и сообщений
+    let users = JSON.parse(localStorage.getItem('whatsapp_users') || '[]');
+    let messages = JSON.parse(localStorage.getItem('whatsapp_messages') || '{}');
+    let calls = JSON.parse(localStorage.getItem('whatsapp_calls') || '[]');
+
+    // DOM элементы
+    const authScreen = document.getElementById('authScreen');
+    const mainApp = document.getElementById('mainApp');
+    const phoneInput = document.getElementById('phoneInput');
+    const codeInput = document.getElementById('codeInput');
+    const sendCodeBtn = document.getElementById('sendCodeBtn');
+    const verifyCodeBtn = document.getElementById('verifyCodeBtn');
+    const logoutBtn = document.getElementById('logoutBtn');
+    const profileBtn = document.getElementById('profileBtn');
+    const profileModal = document.getElementById('profileModal');
+    const callModal = document.getElementById('callModal');
+    const voiceMsgBtn = document.getElementById('voiceMsgBtn');
+    const searchPhone = document.getElementById('searchPhone');
+    const searchResult = document.getElementById('searchResult');
+    const callsList = document.getElementById('callsList');
+    const messagesArea = document.getElementById('messagesArea');
+    const messageInput = document.getElementById('messageInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const recordStatus = document.getElementById('recordStatus');
+    const userAvatar = document.getElementById('userAvatar');
+    const callHeaderBtn = document.getElementById('callHeaderBtn');
+
+    // ========== РЕГИСТРАЦИЯ ==========
+    sendCodeBtn.onclick = () => {
+        const phone = phoneInput.value.trim();
+        if (!phone) {
+            alert('Введите номер телефона');
+            return;
+        }
+        document.getElementById('codeSection').style.display = 'block';
+        sendCodeBtn.style.display = 'none';
+        alert(`Код 123456 отправлен на ${phone}`);
+    };
+
+    verifyCodeBtn.onclick = () => {
+        const code = codeInput.value.trim();
+        if (code !== '123456') {
+            alert('Неверный код. Используйте 123456');
+            return;
+        }
+        const phone = phoneInput.value.trim();
+        
+        // Проверяем или создаём пользователя
+        let user = users.find(u => u.phone === phone);
+        if (!user) {
+            user = {
+                phone: phone,
+                name: phone.slice(-8),
+                avatar: phone.slice(-2).toUpperCase(),
+                status: 'online',
+                registeredAt: new Date().toISOString()
+            };
+            users.push(user);
+            localStorage.setItem('whatsapp_users', JSON.stringify(users));
+        }
+        currentUser = user;
+        localStorage.setItem('whatsapp_current_user', JSON.stringify(currentUser));
+        
+        authScreen.style.display = 'none';
+        mainApp.style.display = 'flex';
+        loadContacts();
+        loadCalls();
+        updateUserAvatar();
+    };
+
+    // Выход
+    logoutBtn.onclick = () => {
+        localStorage.removeItem('whatsapp_current_user');
+        currentUser = null;
+        authScreen.style.display = 'flex';
+        mainApp.style.display = 'none';
+        document.getElementById('codeSection').style.display = 'none';
+        sendCodeBtn.style.display = 'block';
+        codeInput.value = '';
+        phoneInput.value = '+79161234567';
+    };
+
+    // Проверка сохранённой сессии
+    function checkSavedSession() {
+        const saved = localStorage.getItem('whatsapp_current_user');
+        if (saved) {
+            currentUser = JSON.parse(saved);
+            if (currentUser && users.find(u => u.phone === currentUser.phone)) {
+                authScreen.style.display = 'none';
+                mainApp.style.display = 'flex';
+                loadContacts();
+                loadCalls();
+                updateUserAvatar();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Обновить аватар пользователя
+    function updateUserAvatar() {
+        if (currentUser) {
+            userAvatar.innerText = currentUser.avatar || currentUser.name.charAt(0).toUpperCase();
+            document.getElementById('profileName').value = currentUser.name;
+            document.getElementById('profilePhone').innerText = currentUser.phone;
+        }
+    }
+
+    // Обновить профиль
+    window.updateProfile = () => {
+        const newName = document.getElementById('profileName').value;
+        if (newName && currentUser) {
+            currentUser.name = newName;
+            currentUser.avatar = newName.charAt(0).toUpperCase();
+            const userIndex = users.findIndex(u => u.phone === currentUser.phone);
+            if (userIndex !== -1) users[userIndex] = currentUser;
+            localStorage.setItem('whatsapp_users', JSON.stringify(users));
+            localStorage.setItem('whatsapp_current_user', JSON.stringify(currentUser));
+            updateUserAvatar();
+            loadContacts();
+            alert('Профиль обновлён!');
+        }
+        closeProfileModal();
+    };
+
+    window.closeProfileModal = () => {
+        profileModal.style.display = 'none';
+    };
+
+    profileBtn.onclick = () => {
+        profileModal.style.display = 'flex';
+        updateUserAvatar();
+    };
+
+    // Загрузка контактов
+    function loadContacts() {
+        const contactsList = document.getElementById('contactsList');
+        const otherUsers = users.filter(u => u.phone !== currentUser.phone);
+        
+        if (otherUsers.length === 0) {
+            contactsList.innerHTML = '<div style="padding: 20px; text-align: center; color: #667781;">👋 Добавьте друзей!<br>Попросите их зарегистрироваться</div>';
+            return;
+        }
+        
+        contactsList.innerHTML = otherUsers.map(user => `
+            <div class="chat-item" data-phone="${user.phone}">
+                <div class="chat-avatar">${user.avatar || user.name.charAt(0)}</div>
+                <div class="chat-info">
+                    <div class="chat-name">${user.name}</div>
+                    <div class="chat-last-msg">${user.status || 'онлайн'}</div>
+                </div>
+                <button class="call-btn-small" data-call="${user.phone}">📞</button>
+            </div>
+        `).join('');
+        
+        // Добавляем обработчики
+        document.querySelectorAll('.chat-item').forEach(el => {
+            el.addEventListener('click', (e) => {
+                if (!e.target.closest('.call-btn-small')) {
+                    const phone = el.dataset.phone;
+                    startChat(phone);
+                }
+            });
+            const callBtn = el.querySelector('.call-btn-small');
+            if (callBtn) {
+                callBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const phone = callBtn.dataset.call;
+                    makeCall(phone);
+                });
+            }
+        });
+    }
+
+    // Поиск по номеру
+    searchPhone.oninput = () => {
+        const query = searchPhone.value.trim();
+        if (query.length < 3) {
+            searchResult.innerHTML = '';
+            return;
+        }
+        const found = users.find(u => u.phone.includes(query) && u.phone !== currentUser.phone);
+        if (found) {
+            searchResult.innerHTML = `
+                <div class="search-result-item">
+                    <span>📱 ${found.name} (${found.phone})</span>
+                    <div>
+                        <button onclick="startChat('${found.phone}')">💬</button>
+                        <button onclick="makeCall('${found.phone}')">📞</button>
+                    </div>
+                </div>
+            `;
+        } else {
+            searchResult.innerHTML = '<div class="search-result-item">❌ Пользователь не найден</div>';
+        }
+    };
+
+    // Начать чат
+    window.startChat = (otherPhone) => {
+        currentChatId = [currentUser.phone, otherPhone].sort().join('_');
+        const otherUser = users.find(u => u.phone === otherPhone);
+        if (otherUser) {
+            document.getElementById('currentChatName').innerText = otherUser.name;
+            document.getElementById('currentChatAvatar').innerText = otherUser.avatar || otherUser.name.charAt(0);
+        }
+        document.getElementById('chatWindow').style.display = 'flex';
+        loadMessages();
+        
+        // Мобильная адаптация
+        if (window.innerWidth <= 700) {
+            document.getElementById('chatsPanel').classList.add('hide-on-mobile');
+        }
+    };
+
+    // Загрузка сообщений
+    function loadMessages() {
+        if (!currentChatId) return;
+        const chatMessages = messages[currentChatId] || [];
+        if (chatMessages.length === 0) {
+            messagesArea.innerHTML = '<div style="text-align: center; color: #667781; margin-top: 50px;">💬 Напишите первое сообщение!</div>';
+            return;
+        }
+        
+        messagesArea.innerHTML = chatMessages.map(msg => {
+            const isOutgoing = msg.sender === currentUser.phone;
+            return `
+                <div class="message ${isOutgoing ? 'outgoing' : 'incoming'}">
+                    <div class="message-text">${escapeHtml(msg.text || '')}</div>
+                    ${msg.audioURL ? `<audio controls src="${msg.audioURL}"></audio>` : ''}
+                    <div class="message-time">${msg.time}</div>
+                </div>
+            `;
+        }).join('');
+        messagesArea.scrollTop = messagesArea.scrollHeight;
+    }
+
+    function escapeHtml(text) {
+        if (!text) return '';
+        return text.replace(/[&<>]/g, function(m) {
+            if (m === '&') return '&amp;';
+            if (m === '<') return '&lt;';
+            if (m === '>') return '&gt;';
+            return m;
+        });
+    }
+
+    // Отправка текстового сообщения
+    sendBtn.onclick = () => {
+        const text = messageInput.value.trim();
+        if (!text || !currentChatId) return;
+        
+        const newMsg = {
+            id: Date.now(),
+            text: text,
+            sender: currentUser.phone,
+            time: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
+            timestamp: Date.now()
+        };
+        
+        if (!messages[currentChatId]) messages[currentChatId] = [];
+        messages[currentChatId].push(newMsg);
+        localStorage.setItem('whatsapp_messages', JSON.stringify(messages));
+        
+        messageInput.value = '';
+        loadMessages();
+        
+        // Имитация ответа
+        setTimeout(() => {
+            const otherPhone = currentChatId.replace(currentUser.phone, '').replace('_', '').replace(currentUser.phone, '');
+            simulateReply(otherPhone);
+        }, 2000);
+    };
+
+    messageInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') sendBtn.click();
+    });
+
+    // Имитация ответа
+    function simulateReply(otherPhone) {
+        const replies = ['Привет! 😊', 'Как дела?', 'Отлично, спасибо!', '👍', 'Понял, договорились!', 'Хорошего дня!'];
+        const randomReply = replies[Math.floor(Math.random() * replies.length)];
+        
+        const newMsg = {
+            id: Date.now(),
+            text: randomReply,
+            sender: otherPhone,
+            time: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
+            timestamp: Date.now()
+        };
+        
+        if (!messages[currentChatId]) messages[currentChatId] = [];
+        messages[currentChatId].push(newMsg);
+        localStorage.setItem('whatsapp_messages', JSON.stringify(messages));
+        loadMessages();
+    }
+
+    // ========== ГОЛОСОВЫЕ СООБЩЕНИЯ ==========
+    voiceMsgBtn.onmousedown = async () => {
+        if (!currentChatId) {
+            alert('Сначала выберите чат');
+            return;
+        }
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            mediaRecorder = new MediaRecorder(stream);
+            audioChunks = [];
+            
+            mediaRecorder.ondataavailable = event => audioChunks.push(event.data);
+            mediaRecorder.onstop = () => {
+                const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                const audioURL = URL.createObjectURL(audioBlob);
+                
+                const newMsg = {
+                    id: Date.now(),
+                    text: '🎤 Голосовое сообщение',
+                    audioURL: audioURL,
+                    sender: currentUser.phone,
+                    time: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
+                    timestamp: Date.now()
+                };
+                
+                if (!messages[currentChatId]) messages[currentChatId] = [];
+                messages[currentChatId].push(newMsg);
+                localStorage.setItem('whatsapp_messages', JSON.stringify(messages));
+                loadMessages();
+                
+                stream.getTracks().forEach(track => track.stop());
+                recordStatus.style.display = 'none';
+            };
+            
+            mediaRecorder.start();
+            isRecording = true;
+            recordStatus.style.display = 'block';
+            
+            setTimeout(() => {
+                if (mediaRecorder && mediaRecorder.state === 'recording') {
+                    mediaRecorder.stop();
+                    isRecording = false;
+                }
+            }, 30000);
+        } catch (err) {
+            alert('Нет доступа к микрофону');
+        }
+    };
+    
+    voiceMsgBtn.onmouseup = () => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+            mediaRecorder.stop();
+            isRecording = false;
+            recordStatus.style.display = 'none';
+        }
+    };
+    
+    voiceMsgBtn.ontouchend = () => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+            mediaRecorder.stop();
+            isRecording = false;
+            recordStatus.style.display = 'none';
+        }
+    };
+
+    // ========== ЗВОНКИ ==========
+    window.makeCall = (otherPhone) => {
+        const otherUser = users.find(u => u.phone === otherPhone);
+        if (!otherUser) {
+            alert('Пользователь не найден');
+            return;
+        }
+        
+        activeCall = {
+            to: otherPhone,
+            from: currentUser.phone,
+            startTime: new Date(),
+            status: 'calling'
+        };
+        
+        callModal.style.display = 'flex';
+        document.getElementById('callStatus').innerHTML = `📞 Звонок ${otherUser.name}...`;
+        
+        // Сохраняем в историю звонков
+        calls.unshift({
+            id: Date.now(),
+            from: currentUser.phone,
+            to: otherPhone,
+            type: 'исходящий',
+            time: new Date().toLocaleString(),
+            duration: '—'
+        });
+        localStorage.setItem('whatsapp_calls', JSON.stringify(calls));
+        loadCalls();
+        
+        setTimeout(() => {
+            if (activeCall && activeCall.status === 'calling') {
+                document.getElementById('callStatus').innerHTML = `🔴 Нет ответа`;
+                setTimeout(() => endCall(), 2000);
+            }
+        }, 15000);
+    };
+    
+    window.endCall = () => {
+        if (activeCall) {
+            activeCall.status = 'ended';
+            activeCall = null;
+        }
+        callModal.style.display = 'none';
+        // Обновляем последний звонок в истории
+        loadCalls();
+    };
+    
+    callHeaderBtn.onclick = () => {
+        if (currentChatId) {
+            const otherPhone = currentChatId.replace(currentUser.phone, '').replace('_', '').replace(currentUser.phone, '');
+            makeCall(otherPhone);
+        }
+    };
+    
+    function loadCalls() {
+        const myCalls = calls.filter(c => c.from === currentUser?.phone || c.to === currentUser?.phone);
+        if (myCalls.length === 0) {
+            callsList.innerHTML = '<h4>📞 История звонков</h4><div style="font-size:12px;color:#888;">Звонков пока нет</div>';
+            return;
+        }
+        callsList.innerHTML = '<h4>📞 История звонков</h4>' + myCalls.slice(0, 5).map(c => `
+            <div class="call-item">
+                ${c.type === 'исходящий' ? '📤' : '📥'} ${c.to === currentUser?.phone ? c.from : c.to} — ${c.time}
+            </div>
+        `).join('');
+    }
+
+    // Шапка чата для мобильного (возврат к списку)
+    document.getElementById('chatHeader').addEventListener('click', () => {
+        if (window.innerWidth <= 700) {
+            document.getElementById('chatsPanel').classList.remove('hide-on-mobile');
+        }
+    });
+
+    // Запуск
+    if (!checkSavedSession()) {
+        // Ждём регистрации
+    }
+    
+    // Добавляем демо-пользователя, если никого нет
+    if (users.length === 0) {
+        users.push({ phone: '+79161234567', name: 'Анна', avatar: 'А', status: 'онлайн' });
+        users.push({ phone: '+79261234567', name: 'Дмитрий', avatar: 'Д', status: 'онлайн' });
+        users.push({ phone: '+79361234567', name: 'Мария', avatar: 'М', status: 'онлайн' });
+        localStorage.setItem('whatsapp_users', JSON.stringify(users));
+    }
+</script>
 </body>
 </html>
